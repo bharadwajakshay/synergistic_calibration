@@ -129,3 +129,16 @@ dmypy.json
 
 # Other Files
 .DS_Store
+
+# pretrained models
+/.pretrainted_model/
+
+# other folders
+/.vscode
+/data
+/results
+/matlab
+
+# other files
+*.pkl
+
