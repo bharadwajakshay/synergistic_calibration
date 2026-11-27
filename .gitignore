@@ -142,3 +142,4 @@ dmypy.json
 # other files
 *.pkl
 
+prediction.txt
