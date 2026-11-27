@@ -1,4 +1,4 @@
-from numpy.lib.type_check import imag
+from numpy import imag
 import open3d as o3d
 import numpy as np
 from torch.utils.data import Dataset
@@ -11,34 +11,49 @@ from tqdm import tqdm
 from torchvision import transforms
 
 def getCentroid(nparray):
-    pcd = o3d.geometry.PointCloud()
-    pcd.points = o3d.utility.Vector3dVector(nparray)
-    centroid = pcd.get_center()
-    return centroid
+    """Calculates the geometric center of a point array."""
+    if nparray.size == 0:
+        return None
+    # More efficient than creating a PCD just for the center
+    return np.mean(nparray, axis=0)
 
-def getAllCentroids(points):
-    redIdx = np.empty(0)
-    initialPoint = 0
-    centroid = np.empty(0)
+def getAllCentroids(points, eps=0.5, min_points=15):
+    """
+    Uses DBSCAN clustering to isolate single objects and return their centroids.
+    
+    Args:
+        points: (N, 3) numpy array.
+        eps: Distance to neighbors in a cluster (meters). Adjust based on density.
+        min_points: Minimum points to form a valid object.
+    """
+    if points.size == 0:
+        return np.empty((0, 3))
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(points)
 
-    # Filter out point farther than 3 meters
-    pcd.remove_statistical_outlier(1,std_ratio=0.5)
+    # 1. Statistical Outlier Removal to clean the data
+    pcd, _ = pcd.remove_statistical_outlier(nb_neighbors=5, std_ratio=2.0)
 
-    pcdKDTree = o3d.geometry.KDTreeFlann(pcd)
+    # 2. DBSCAN Clustering
+    # labels: list of cluster indices. -1 means noise.
+    labels = np.array(pcd.cluster_dbscan(eps=eps, min_points=min_points, print_progress=False))
 
-    while(pcd.has_points()):
-        [k,idx,__] = pcdKDTree.search_radius_vector_3d(pcd.points[initialPoint], 5)
-        if not(k<15):
-            centroid = np.append(centroid,pcd.select_by_index(idx).get_center())
-        pcd = pcd.select_by_index(idx,invert=True)
-        pcdKDTree = o3d.geometry.KDTreeFlann(pcd)
+    centroid_cluster = []
     
-    centroid = centroid.reshape(-1,3)
-    
-    return centroid
+    # 3. Iterate through each unique cluster found
+    max_label = labels.max()
+    for i in range(max_label + 1):
+        # Extract indices belonging to the current cluster
+        cluster_indices = np.where(labels == i)[0]
+        if len(cluster_indices) > 70:
+            cluster_pcd = pcd.select_by_index(cluster_indices)
+        
+            # Calculate the centroid of this specific object
+            centroid_cluster.append({'centroid': cluster_pcd.get_center(),
+                                     'points': np.asarray(cluster_pcd.points) })
+
+    return centroid_cluster
 
 def normalizePtCld(pointcloud):
     centroid = np.mean(pointcloud, axis=0)
@@ -373,3 +388,35 @@ def extractCentroids(pointCloud):
 def refineTranformation(impPts, ptCldPts, initialRVec,  initialTVec, K, D):
     rVec, tVec = cv2.solvePnPRefineLM(ptCldPts, impPts, K, None, initialRVec, initialTVec)
     return (rVec,tVec)
+
+
+def filter_lidar_to_image(object_points, projected_points, rvec, tvec, img_width, img_height):
+    """
+    Filters 3D points and their 2D projections to keep only those 
+    visible in the camera frame.
+    """
+    # 1. Pixel Bounds Check
+    # Check if u is between 0 and width
+    # Check if v is between 0 and height
+    u = projected_points[:, 0]
+    v = projected_points[:, 1]
+    
+    mask_x = (u >= 0) & (u < img_width)
+    mask_y = (v >= 0) & (v < img_height)
+    
+    # 2. Depth Check (CRITICAL)
+    # Transform points to Camera Coordinate System to check Z > 0
+    # P_cam = R * P_world + t
+    R, _ = cv2.Rodrigues(rvec) # Convert 3x1 vector to 3x3 matrix
+    
+    # Apply rotation and translation manually
+    # (N, 3) @ (3, 3).T + (3, 1).T  -> dimensions must align
+    points_camera_frame = (object_points @ R.T) + tvec.T
+    
+    # Keep only points where Z > 0 (in front of lens)
+    mask_z = points_camera_frame[:, 2] > 0
+    
+    # 3. Combine all masks
+    final_mask = mask_x & mask_y & mask_z
+    
+    return final_mask

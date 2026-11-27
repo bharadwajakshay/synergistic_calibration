@@ -82,6 +82,123 @@ def plotCentroids(image, centroids, category):
     '''
     return(image)
 
+
+class SegmentImage:
+    def __init__(self, device='cuda:0'):
+        # 1. Store device so we can use it later
+        self.device = torch.device(device)
+        
+        # Load model
+        self.model = torch.hub.load('hustvl/yolop', 'yolop', pretrained=True)
+        self.model = self.model.to(self.device)
+        self.model.eval()
+        
+        # Pre-define constants for normalization (on GPU to save time)
+        self.mean = torch.tensor([0.485, 0.456, 0.406]).to(self.device).view(1, 3, 1, 1)
+        self.std = torch.tensor([0.229, 0.224, 0.225]).to(self.device).view(1, 3, 1, 1)
+
+    def preprocess(self, img):
+        """
+        Custom preprocessing for YOLOP: Resize to 640x640 with Padding (Letterbox)
+        """
+        img_size = 640
+        h0, w0 = img.shape[:2]
+        r = img_size / max(h0, w0)
+
+        # A. Resize while maintaining aspect ratio
+        if r != 1:
+            img = cv2.resize(img, (int(w0 * r), int(h0 * r)), interpolation=cv2.INTER_LINEAR)
+
+        # B. Letterbox Padding (Add gray pixels to make it square)
+        h, w = img.shape[:2]
+        pad_h = img_size - h
+        pad_w = img_size - w
+        # Pad evenly on top/bottom and left/right
+        top, bottom = int(pad_h // 2), int(pad_h - (pad_h // 2))
+        left, right = int(pad_w // 2), int(pad_w - (pad_w // 2))
+        
+        # 114 is the standard gray padding value for YOLO
+        img = cv2.copyMakeBorder(img, top, bottom, left, right, cv2.BORDER_CONSTANT, value=(114, 114, 114))
+
+        return img
+
+    def down_sample_n_segment(self, image):
+        """
+        Args:
+            image: input image in BGR format (loaded via cv2.imread)
+        """
+        # 1. Run custom resize/pad
+        image = self.preprocess(image)
+
+        # 2. Convert BGR -> RGB and HWC -> CHW
+        # transforms.ToTensor() expects RGB, but OpenCV gives BGR.
+        # It's faster to do this in numpy before moving to Tensor.
+        image = image[:, :, ::-1].transpose(2, 0, 1) 
+        
+        # 3. Create Tensor and Move to Device
+        image = np.ascontiguousarray(image)
+        image_tensor = torch.from_numpy(image).to(self.device)
+        image_tensor = image_tensor.float() / 255.0
+
+        # 4. Add Batch Dimension (3, 640, 640) -> (1, 3, 640, 640)
+        if image_tensor.ndimension() == 3:
+            image_tensor = image_tensor.unsqueeze(0)
+
+        # 5. Normalize (using pre-calculated tensors)
+        image_tensor = (image_tensor - self.mean) / self.std
+
+        # 6. Inference
+        with torch.no_grad():
+            det_out, da_seg_out, ll_seg_out = self.model(image_tensor)
+            
+        return det_out, da_seg_out, ll_seg_out
+    
+    def segment(self, image):
+        """
+        Feeds the image at ORIGINAL resolution, only adding necessary padding
+        to satisfy the stride=32 constraint.
+        """
+        h, w = image.shape[:2]
+        
+        # 1. Calculate how much padding is needed to reach a multiple of 32
+        stride = 32
+        # If w is 1920, 1920 % 32 is 0 (pad_w = 0)
+        # If h is 1080, 1080 % 32 is 24, so we need 32 - 24 = 8 pixels of padding
+        pad_h = (stride - (h % stride)) % stride
+        pad_w = (stride - (w % stride)) % stride
+
+        # 2. Add the padding (Right and Bottom only)
+        # We use 114 (gray) or 0 (black) for padding
+        padded_img = cv2.copyMakeBorder(image, 0, pad_h, 0, pad_w, 
+                                        cv2.BORDER_CONSTANT, value=(114, 114, 114))
+
+        # 3. Preprocessing (Standard Normalization)
+        # Convert BGR -> RGB
+        img_in = padded_img[:, :, ::-1].transpose(2, 0, 1)
+        img_in = np.ascontiguousarray(img_in)
+        
+        # Convert to Tensor
+        img_tensor = torch.from_numpy(img_in).to(self.device)
+        img_tensor = img_tensor.float() / 255.0
+        
+        # Normalize
+        if img_tensor.ndimension() == 3:
+            img_tensor = img_tensor.unsqueeze(0)
+            
+        img_tensor = (img_tensor - self.mean) / self.std
+
+        # 4. Inference
+        with torch.no_grad():
+            det_out, da_seg_out, ll_seg_out = self.model(img_tensor)
+
+        # 5. Remove Padding from Output (Optional but recommended)
+        # The output maps will include the padded area. You usually slice it off.
+        # Note: Seg output is usually same size as input (or resized).
+        # If output is 1:1 with input, slice it:
+        # valid_output = output[:, :, :h, :w]
+            
+        return det_out, da_seg_out, ll_seg_out
+    
 def processImage(imageFilename, seqID, mode):
 
     # Get semantic segmentation network
